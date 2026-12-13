@@ -18,7 +18,17 @@ class ModelClient:
             raise ValueError('Model endpoint must use HTTPS')
         self.semaphore=asyncio.Semaphore(concurrency)
         self.calls=[]; self.events=[]; self.cache=self.directory/'cache'; self.cache.mkdir(exist_ok=True)
-        self.rates=json.loads(os.getenv('ARTHA_PRICING_JSON','{}'))
+        # GitHub Actions variables that are unset are sometimes injected as an
+        # empty string. Treat blank pricing as unavailable (not malformed JSON)
+        # so sample runs can still exercise the real model. Scored packaging
+        # separately requires an explicit price table.
+        raw_rates=os.getenv('ARTHA_PRICING_JSON','').strip()
+        try:
+            self.rates=json.loads(raw_rates) if raw_rates else {}
+        except json.JSONDecodeError as exc:
+            raise ValueError('ARTHA_PRICING_JSON must be valid JSON, for example {"model":{"input_per_million":0,"output_per_million":0}}') from exc
+        if not isinstance(self.rates,dict):
+            raise ValueError('ARTHA_PRICING_JSON must be a JSON object keyed by model name')
 
     async def ask(self, role, system, data, images=None, case_id=None):
         model=os.getenv('ARTHA_REVIEW_MODEL',self.model) if role=='review' else os.getenv('ARTHA_VISION_MODEL',self.model) if role=='vision' else os.getenv('ARTHA_PLANNER_MODEL',self.model) if role=='plan' else self.model
