@@ -56,7 +56,23 @@ class ModelClient:
                     self.events.append({'case_id':case_id,'role':role,'cache_key':key,'cached':False})
                     return answer
                 except urllib.error.HTTPError as e:
-                    if e.code not in (429,500,502,503,504) or attempt==3: raise RuntimeError(f'Model HTTP failure {e.code}; credential and response body omitted') from None
+                    # Preserve a short provider diagnostic so exhausted free-tier
+                    # quota, invalid model names, and transient throttling can be
+                    # distinguished from one another in failures.json.
+                    try:
+                        detail=e.read().decode('utf-8','replace').replace(self.key,'[redacted]')[:500]
+                    except Exception:
+                        detail=''
+                    retryable=e.code in (429,500,502,503,504)
+                    if not retryable or attempt==3:
+                        suffix=f': {detail}' if detail else ''
+                        raise RuntimeError(f'Model HTTP failure {e.code}{suffix}') from None
+                    try:
+                        delay=float(e.headers.get('Retry-After',min(2**attempt+random.random(),12)))
+                    except (TypeError,ValueError):
+                        delay=min(2**attempt+random.random(),12)
+                    await asyncio.sleep(min(max(delay,0),60))
+                    continue
                 except (urllib.error.URLError,TimeoutError):
                     if attempt==3: raise RuntimeError('Model network request failed after retries') from None
                 await asyncio.sleep(min(2**attempt+random.random(),12))
