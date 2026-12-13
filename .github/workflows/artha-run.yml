@@ -15,6 +15,10 @@ on:
         required: false
         type: string
         default: ''
+  push:
+    branches: [main]
+    paths:
+      - .github/run-sample-once
 
 permissions:
   contents: read
@@ -24,6 +28,8 @@ jobs:
   run-agent:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      ARTHA_STAGE: ${{ github.event_name == 'push' && 'samples' || inputs.stage }}
     steps:
       - name: Check out the submission branch
         uses: actions/checkout@v4
@@ -37,7 +43,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Restore successful cases from an earlier run
-        if: inputs.stage == 'samples' && inputs.resume_run_id != ''
+        if: env.ARTHA_STAGE == 'samples' && inputs.resume_run_id != ''
         uses: actions/download-artifact@v4
         with:
           name: artha-samples-${{ inputs.resume_run_id }}
@@ -48,7 +54,6 @@ jobs:
 
       - name: Check model configuration
         env:
-          ARTHA_STAGE: ${{ inputs.stage }}
           ARTHA_API_KEY: ${{ secrets.ARTHA_API_KEY }}
           ARTHA_BASE_URL: ${{ vars.ARTHA_BASE_URL }}
           ARTHA_MODEL: ${{ vars.ARTHA_MODEL }}
@@ -80,7 +85,7 @@ jobs:
           PY
 
       - name: Restore successful case checkpoints
-        if: inputs.stage == 'samples'
+        if: github.event_name == 'push' || inputs.stage == 'samples'
         uses: actions/cache@v4
         with:
           path: code/runs/samples
@@ -89,7 +94,7 @@ jobs:
             artha-samples-${{ hashFiles('code/**/*.py', 'dataset/**/*.csv', 'dataset/**/*.sqlite') }}-
 
       - name: Run sample requests
-        if: inputs.stage == 'samples'
+        if: github.event_name == 'push' || inputs.stage == 'samples'
         env:
           ARTHA_API_KEY: ${{ secrets.ARTHA_API_KEY }}
           ARTHA_BASE_URL: ${{ vars.ARTHA_BASE_URL }}
@@ -114,14 +119,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: artha-${{ inputs.stage }}-${{ github.run_id }}
+          name: artha-${{ github.event_name == 'push' && 'samples' || inputs.stage }}-${{ github.run_id }}
           if-no-files-found: warn
           retention-days: 14
           path: |
             sample_predictions*.csv
             output.csv
             code.zip
-            code/runs/${{ inputs.stage }}/failures.json
-            code/runs/${{ inputs.stage }}/usage.jsonl
-            code/runs/${{ inputs.stage }}/evaluation/**
-            code/runs/${{ inputs.stage }}/traces/**
+            code/runs/${{ github.event_name == 'push' && 'samples' || inputs.stage }}/failures.json
+            code/runs/${{ github.event_name == 'push' && 'samples' || inputs.stage }}/usage.jsonl
+            code/runs/${{ github.event_name == 'push' && 'samples' || inputs.stage }}/evaluation/**
+            code/runs/${{ github.event_name == 'push' && 'samples' || inputs.stage }}/traces/**
