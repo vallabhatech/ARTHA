@@ -30,6 +30,34 @@ class ModelClient:
         if not isinstance(self.rates,dict):
             raise ValueError('ARTHA_PRICING_JSON must be a JSON object keyed by model name')
 
+    def _record_usage(self,raw,model,cache_key,role,case_id):
+        usage=raw.get('usage')
+        if not usage or 'prompt_tokens' not in usage or 'completion_tokens' not in usage:
+            raise RuntimeError('Provider omitted actual usage; cannot certify token report')
+        call={'case_id':case_id,'role':role,'model':raw.get('model',model),'requested_model':model,
+              'usage':usage,'cache_key':cache_key,'time':time.time()}
+        self.calls.append(call)
+        with (self.directory/'usage.jsonl').open('a') as f:f.write(canonical(call)+'\n')
+        return call
+
+    async def _post_with_retries(self,payload):
+        for attempt in range(4):
+            try:
+                return await asyncio.to_thread(self._post,payload)
+            except urllib.error.HTTPError as e:
+                try:detail=e.read().decode('utf-8','replace').replace(self.key,'[redacted]')[:500]
+                except Exception:detail=''
+                if e.code not in (429,500,502,503,504) or attempt==3:
+                    suffix=f': {detail}' if detail else ''
+                    raise RuntimeError(f'Model HTTP failure {e.code}{suffix}') from None
+                try:delay=float(e.headers.get('Retry-After',min(2**attempt+random.random(),12)))
+                except (TypeError,ValueError):delay=min(2**attempt+random.random(),12)
+                await asyncio.sleep(min(max(delay,0),60))
+            except (urllib.error.URLError,TimeoutError):
+                if attempt==3:raise RuntimeError('Model network request failed after retries') from None
+                await asyncio.sleep(min(2**attempt+random.random(),12))
+        raise RuntimeError('Model retries exhausted')
+
     async def ask(self, role, system, data, images=None, case_id=None):
         model=os.getenv('ARTHA_REVIEW_MODEL',self.model) if role=='review' else os.getenv('ARTHA_VISION_MODEL',self.model) if role=='vision' else os.getenv('ARTHA_PLANNER_MODEL',self.model) if role=='plan' else self.model
         content=[{'type':'text','text':canonical(data)}]
@@ -40,43 +68,32 @@ class ModelClient:
             result=json.loads(path.read_text()); self.events.append({'case_id':case_id,'role':role,'cache_key':key,'cached':True})
             return result['answer']
         async with self.semaphore:
-            for attempt in range(4):
+            raw=await self._post_with_retries(payload)
+            call=self._record_usage(raw,model,key,role,case_id)
+            response=raw['choices'][0]['message']['content']
+            try:
+                answer=json.loads(response)
+            except (json.JSONDecodeError,TypeError) as exc:
+                # A provider may occasionally violate JSON mode. Ask the same
+                # configured model for a syntax-only repair, preserving the
+                # original content and counting the additional tokens.
+                repair_payload={'model':model,'messages':[
+                    {'role':'system','content':'Repair the supplied text into exactly one valid JSON object. Preserve every field and value; change syntax only. Return JSON only.'},
+                    {'role':'user','content':canonical({'invalid_json':response,'parse_error':str(exc)})}],
+                    'response_format':{'type':'json_object'}}
+                repair_raw=await self._post_with_retries(repair_payload)
+                repair_key=digest(repair_payload)
+                repair_call=self._record_usage(repair_raw,model,repair_key,role+'_json_repair',case_id)
                 try:
-                    raw=await asyncio.to_thread(self._post,payload)
-                    usage=raw.get('usage')
-                    if not usage or 'prompt_tokens' not in usage or 'completion_tokens' not in usage:
-                        raise RuntimeError('Provider omitted actual usage; cannot certify token report')
-                    call={'case_id':case_id,'role':role,'model':raw.get('model',model),'requested_model':model,'usage':usage,'cache_key':key,'time':time.time()}
-                    self.calls.append(call)
-                    with (self.directory/'usage.jsonl').open('a') as f: f.write(canonical(call)+'\n')
-                    answer=json.loads(raw['choices'][0]['message']['content'])
-                    if not isinstance(answer,dict): raise ValueError('Model response must be a JSON object')
-                    result={'answer':answer,'call':call}
-                    tmp=path.with_suffix('.tmp');tmp.write_text(canonical(result));tmp.replace(path)
-                    self.events.append({'case_id':case_id,'role':role,'cache_key':key,'cached':False})
-                    return answer
-                except urllib.error.HTTPError as e:
-                    # Preserve a short provider diagnostic so exhausted free-tier
-                    # quota, invalid model names, and transient throttling can be
-                    # distinguished from one another in failures.json.
-                    try:
-                        detail=e.read().decode('utf-8','replace').replace(self.key,'[redacted]')[:500]
-                    except Exception:
-                        detail=''
-                    retryable=e.code in (429,500,502,503,504)
-                    if not retryable or attempt==3:
-                        suffix=f': {detail}' if detail else ''
-                        raise RuntimeError(f'Model HTTP failure {e.code}{suffix}') from None
-                    try:
-                        delay=float(e.headers.get('Retry-After',min(2**attempt+random.random(),12)))
-                    except (TypeError,ValueError):
-                        delay=min(2**attempt+random.random(),12)
-                    await asyncio.sleep(min(max(delay,0),60))
-                    continue
-                except (urllib.error.URLError,TimeoutError):
-                    if attempt==3: raise RuntimeError('Model network request failed after retries') from None
-                await asyncio.sleep(min(2**attempt+random.random(),12))
-        raise RuntimeError('Model retries exhausted')
+                    answer=json.loads(repair_raw['choices'][0]['message']['content'])
+                except (json.JSONDecodeError,TypeError) as repair_exc:
+                    raise ValueError(f'Provider JSON remained invalid after one syntax repair: {repair_exc}') from None
+                call=repair_call
+            if not isinstance(answer,dict):raise ValueError('Model response must be a JSON object')
+            result={'answer':answer,'call':call}
+            tmp=path.with_suffix('.tmp');tmp.write_text(canonical(result));tmp.replace(path)
+            self.events.append({'case_id':case_id,'role':role,'cache_key':key,'cached':False})
+            return answer
 
     def _post(self,payload):
         req=urllib.request.Request(self.url+'/chat/completions',data=canonical(payload).encode(),headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json'})
