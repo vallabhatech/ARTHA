@@ -49,19 +49,30 @@ async def run(args):
             print(req['case_id'], 'PASS' if trace['passed'] else 'FAIL',flush=True)
             return out
     results=await asyncio.gather(*(one(r) for r in requests),return_exceptions=True)
-    failures=[(requests[i]['case_id'],type(r).__name__,str(r)) for i,r in enumerate(results) if isinstance(r,BaseException)]
-    if failures:
-        (args.run_dir/'failures.json').write_text(canonical(failures));raise RuntimeError(f'{len(failures)} cases failed execution; no CSV written. See failures.json.')
-    traces=[json.loads((checkpoint/(r['case_id']+'.json')).read_text()) for r in requests]
+    failures=[{'case_id':requests[i]['case_id'],'error_type':type(r).__name__,'error':str(r)} for i,r in enumerate(results) if isinstance(r,BaseException)]
+    completed=[r for i,r in enumerate(requests) if not isinstance(results[i],BaseException)]
+    traces=[json.loads((checkpoint/(r['case_id']+'.json')).read_text()) for r in completed]
     report(args.run_dir,traces,client.rates)
+    target=args.output or (ROOT/'sample_predictions.csv' if args.samples else ROOT/'output.csv')
+    if args.limit and target.name=='output.csv':raise ValueError('Partial runs cannot write submission output.csv')
+    if failures:
+        (args.run_dir/'failures.json').write_text(canonical(failures))
+        partial=target.with_name(target.name.replace('.csv','.partial.csv'))
+        csv_write(partial,[results[i] for i in range(len(results)) if not isinstance(results[i],BaseException)])
+        print(f'Generated partial CSV {partial} ({len(completed)}/{len(requests)} runtime completions). Failed cases are recorded in {args.run_dir / "failures.json"}.',flush=True)
+        raise RuntimeError(f'{len(failures)} cases failed execution; partial CSV and checkpoint saved for resume.')
     if not args.samples and not args.limit:
         import shutil
         for filename in ('evaluation.md','usage_report.md'):
             shutil.copy2(args.run_dir/'evaluation'/filename,Path(__file__).parent/'evaluation'/filename)
-    if any(not t['passed'] for t in traces):raise RuntimeError('Evaluation failed; traces and reports retained, no submission CSV written')
-    target=args.output or (ROOT/'sample_predictions.csv' if args.samples else ROOT/'output.csv')
-    if args.limit and target.name=='output.csv':raise ValueError('Partial runs cannot write submission output.csv')
+    if any(not t['passed'] for t in traces):
+        partial=target.with_name(target.name.replace('.csv','.review.csv'))
+        csv_write(partial,results)
+        print(f'Generated review CSV {partial}; at least one case needs evaluator review.',flush=True)
+        raise RuntimeError('Evaluation failed; review CSV, traces and reports retained; no final CSV written')
     csv_write(target,results);print('Generated',target)
+    partial=target.with_name(target.name.replace('.csv','.partial.csv'))
+    if partial.exists():partial.unlink()
 
 
 def report(run_dir,traces,rates):
