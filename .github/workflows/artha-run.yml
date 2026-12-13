@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   run-agent:
@@ -63,6 +64,15 @@ jobs:
               print('No pricing configured; sample run can proceed, but its usage report will show cost as unavailable.')
           PY
 
+      - name: Restore successful case checkpoints
+        if: inputs.stage == 'samples'
+        uses: actions/cache@v4
+        with:
+          path: code/runs/samples
+          key: artha-samples-${{ hashFiles('code/**/*.py', 'dataset/**/*.csv', 'dataset/**/*.sqlite') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            artha-samples-${{ hashFiles('code/**/*.py', 'dataset/**/*.csv', 'dataset/**/*.sqlite') }}-
+
       - name: Run sample requests
         if: inputs.stage == 'samples'
         env:
@@ -93,8 +103,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: |
-            sample_predictions.csv
+            sample_predictions*.csv
             output.csv
             code.zip
+            code/runs/${{ inputs.stage }}/failures.json
+            code/runs/${{ inputs.stage }}/usage.jsonl
             code/runs/${{ inputs.stage }}/evaluation/**
             code/runs/${{ inputs.stage }}/traces/**
