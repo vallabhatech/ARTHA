@@ -1,0 +1,9 @@
+{
+  "ARTHA_BASE_URL": "https://YOUR_PROVIDER/v1",
+  "ARTHA_MODEL": "YOUR_JSON_AND_VISION_CAPABLE_MODEL",
+  "ARTHA_PLANNER_MODEL": "OPTIONAL_PLANNER_MODEL",
+  "ARTHA_REVIEW_MODEL": "OPTIONAL_INDEPENDENT_REVIEW_MODEL",
+  "ARTHA_VISION_MODEL": "OPTIONAL_VISION_MODEL",
+  "ARTHA_PRICING_JSON": {"YOUR_MODEL": {"input_per_million": 0, "output_per_million": 0}},
+  "note": "Illustrative schema only, not loaded automatically. Set real provider prices and environment variables. Never put an API key in this file."
+}
