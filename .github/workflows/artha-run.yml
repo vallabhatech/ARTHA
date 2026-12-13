@@ -32,19 +32,35 @@ jobs:
 
       - name: Check model configuration
         env:
+          ARTHA_STAGE: ${{ inputs.stage }}
           ARTHA_API_KEY: ${{ secrets.ARTHA_API_KEY }}
           ARTHA_BASE_URL: ${{ vars.ARTHA_BASE_URL }}
           ARTHA_MODEL: ${{ vars.ARTHA_MODEL }}
           ARTHA_PRICING_JSON: ${{ vars.ARTHA_PRICING_JSON }}
         run: |
           python - <<'PY'
-          import os, sys
+          import json, os, sys
           missing = [name for name in ('ARTHA_API_KEY', 'ARTHA_BASE_URL', 'ARTHA_MODEL') if not os.getenv(name)]
           if missing:
               print('Configure repository secret ARTHA_API_KEY and repository variables ARTHA_BASE_URL and ARTHA_MODEL. Missing: ' + ', '.join(missing))
               sys.exit(1)
-          if not os.getenv('ARTHA_PRICING_JSON'):
-              print('ARTHA_PRICING_JSON is missing. The run can proceed, but priced packaging will fail.')
+          raw = (os.getenv('ARTHA_PRICING_JSON') or '').strip()
+          if os.getenv('ARTHA_STAGE') == 'scored':
+              if not raw:
+                  print('Scored run stopped before model calls: set repository variable ARTHA_PRICING_JSON with prices for ARTHA_MODEL.')
+                  sys.exit(1)
+              try:
+                  rates = json.loads(raw)
+              except json.JSONDecodeError:
+                  print('Scored run stopped before model calls: ARTHA_PRICING_JSON is not valid JSON.')
+                  sys.exit(1)
+              model = os.environ['ARTHA_MODEL']
+              price = rates.get(model) if isinstance(rates, dict) else None
+              if not isinstance(price, dict) or not all(isinstance(price.get(k), (int, float)) for k in ('input_per_million', 'output_per_million')):
+                  print(f'Scored run stopped before model calls: pricing for {model} must include numeric input_per_million and output_per_million.')
+                  sys.exit(1)
+          elif not raw:
+              print('No pricing configured; sample run can proceed, but its usage report will show cost as unavailable.')
           PY
 
       - name: Run sample requests
