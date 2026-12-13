@@ -17,6 +17,9 @@ class ModelClient:
         if not self.url.startswith('https://'):
             raise ValueError('Model endpoint must use HTTPS')
         self.semaphore=asyncio.Semaphore(concurrency)
+        try:self.min_request_interval=max(0.0,float(os.getenv('ARTHA_MIN_REQUEST_INTERVAL_SECONDS','0')))
+        except ValueError as exc:raise ValueError('ARTHA_MIN_REQUEST_INTERVAL_SECONDS must be numeric') from exc
+        self.rate_lock=asyncio.Lock();self.last_request_started=0.0
         self.calls=[]; self.events=[]; self.cache=self.directory/'cache'; self.cache.mkdir(exist_ok=True)
         # GitHub Actions variables that are unset are sometimes injected as an
         # empty string. Treat blank pricing as unavailable (not malformed JSON)
@@ -43,6 +46,11 @@ class ModelClient:
     async def _post_with_retries(self,payload):
         for attempt in range(4):
             try:
+                async with self.rate_lock:
+                    now=time.monotonic()
+                    wait=max(0.0,self.min_request_interval-(now-self.last_request_started))
+                    if wait:await asyncio.sleep(wait)
+                    self.last_request_started=time.monotonic()
                 return await asyncio.to_thread(self._post,payload)
             except urllib.error.HTTPError as e:
                 try:detail=e.read().decode('utf-8','replace').replace(self.key,'[redacted]')[:500]
@@ -52,6 +60,7 @@ class ModelClient:
                     raise RuntimeError(f'Model HTTP failure {e.code}{suffix}') from None
                 try:delay=float(e.headers.get('Retry-After',min(2**attempt+random.random(),12)))
                 except (TypeError,ValueError):delay=min(2**attempt+random.random(),12)
+                if e.code==429 and 'per minute' in detail.lower():delay=max(delay,60.0)
                 await asyncio.sleep(min(max(delay,0),60))
             except (urllib.error.URLError,TimeoutError):
                 if attempt==3:raise RuntimeError('Model network request failed after retries') from None
