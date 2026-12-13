@@ -1,4 +1,5 @@
-import unittest,sys,tempfile,sqlite3,copy,csv,json,random
+import unittest,sys,tempfile,sqlite3,copy,csv,json,random,asyncio,os
+from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from artha.evidence import EvidenceStore,latest
@@ -6,7 +7,7 @@ from artha.metrics import reconstruct,compare,status,counterfactuals
 from artha.optimizer import optimize
 from artha.evaluator import verify
 from artha.planning import calculate,validate_plan,experiment_feasibility
-from artha.llm import digest
+from artha.llm import ModelClient,digest
 
 DATA=Path(__file__).resolve().parents[2]/'dataset'
 
@@ -89,6 +90,20 @@ class CoreTests(unittest.TestCase):
     def test_unsupported_constraint_rejected(self):
         with self.assertRaises(ValueError):validate_plan({'minimum_outcomes':10},self.b)
         with self.assertRaises(ValueError):validate_plan({'candidate_rules':[{'source_id':self.req['case_id'],'quote':'invented'}]},self.b)
+    def test_quote_whitespace_and_unicode_normalization(self):
+        plan={'candidate_rules':[{'ad_id':self.b['ads'][0]['ad_id'],'scope_id':self.b['scopes'][0]['scope_id'],
+            'source_id':self.req['case_id'],'quote':'Boston’s cheaper Starbucks video\n is on the booking list'}]}
+        self.assertIs(validate_plan(plan,self.b),plan)
+    def test_malformed_provider_json_uses_one_measured_repair(self):
+        usage={'prompt_tokens':10,'completion_tokens':4}
+        malformed={'model':'mock','choices':[{'message':{'content':'{"text":"bad "quote""}'}}],'usage':usage}
+        repaired={'model':'mock','choices':[{'message':{'content':'{"text":"repaired"}'}}],'usage':usage}
+        env={'ARTHA_API_KEY':'test-key','ARTHA_BASE_URL':'https://example.test/v1','ARTHA_MODEL':'mock','ARTHA_PRICING_JSON':''}
+        with tempfile.TemporaryDirectory() as td,patch.dict(os.environ,env),patch.object(ModelClient,'_post',side_effect=[malformed,repaired]):
+            client=ModelClient(td,1)
+            answer=asyncio.run(client.ask('plan','system',{'x':1},case_id='case_test'))
+            self.assertEqual(answer,{'text':'repaired'})
+            self.assertEqual(len((Path(td)/'usage.jsonl').read_text().splitlines()),2)
     def test_experiment_budget_not_rollout_deduction(self):
         p={'experiment':{'arm_costs_usd':[25,25],'one_time_fee_usd':10,'delivery_days':2,'reporting_days':7,'result_deadline':'2026-06-07'}}
         r=experiment_feasibility(p,self.req,50)
