@@ -10,6 +10,11 @@ on:
         options:
           - samples
           - scored
+      resume_run_id:
+        description: Optional previous sample run ID whose successful cases should be reused
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -30,6 +35,16 @@ jobs:
 
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Restore successful cases from an earlier run
+        if: inputs.stage == 'samples' && inputs.resume_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: artha-samples-${{ inputs.resume_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.resume_run_id }}
+          path: .
 
       - name: Check model configuration
         env:
