@@ -8,6 +8,7 @@ from artha.optimizer import optimize
 from artha.evaluator import verify
 from artha.planning import calculate,validate_plan,experiment_feasibility
 from artha.llm import ModelClient,digest
+from artha.agent import completed_comparisons,finalize_comparisons
 
 DATA=Path(__file__).resolve().parents[2]/'dataset'
 
@@ -87,21 +88,37 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(calculate({'op':'div','args':[{'ref':'x','field':'spend'},4]},{'x':{'spend':20}}),5)
         self.assertIsNone(calculate({'op':'div','args':[3,0]},{}))
         with self.assertRaises(ValueError):calculate({'op':'exec','args':[]},{})
-    def test_unknown_minimum_still_rejected(self):
-        with self.assertRaises(ValueError):validate_plan({'minimum_outcomes':10},self.b)
+    def test_unverifiable_minimum_is_retained_conservatively(self):
+        plan={'minimum_outcomes':10}
+        validate_plan(plan,self.b)
+        self.assertEqual(plan['minimum_outcomes'],10)
+        self.assertIn('minimum_outcomes',[x.get('field') for x in plan['citation_warnings']])
     def test_nonliteral_quote_warns_but_keeps_resolvable_source(self):
         plan={'candidate_rules':[{'ad_id':self.b['ads'][0]['ad_id'],'scope_id':self.b['scopes'][0]['scope_id'],
-            'source_id':self.req['case_id'],'quote':'invented'}]}
+            'allowed':True,'source_id':self.req['case_id'],'quote':'invented'}]}
         self.assertIs(validate_plan(plan,self.b),plan)
-        self.assertEqual(plan['citation_warnings'][0]['source_id'],self.req['case_id'])
+        self.assertIn(self.req['case_id'],[x.get('source_id') for x in plan['citation_warnings']])
+    def test_malformed_planner_expressions_and_ad_rules_are_ignored(self):
+        plan={'candidate_rules':[{'ad_id':'unknown-ad','scope_id':self.b['scopes'][0]['scope_id'],'allowed':False,
+                 'source_id':self.req['case_id'],'quote':'Boston video'}],
+              'calculations':[{'name':'bad_ref','expression':{'ref':'missing-source','field':'outcome_count'}}]}
+        validate_plan(plan,self.b)
+        self.assertEqual(plan['candidate_rules'],[])
+        self.assertEqual(plan['calculations'],[])
+        self.assertTrue(plan['citation_warnings'])
+    def test_malformed_planner_collections_do_not_crash(self):
+        plan={'candidate_rules':'not a list','calculations':'not a list','media_requests':["bad entry"]}
+        self.assertIs(validate_plan(plan,self.b),plan)
+        self.assertEqual(plan['candidate_rules'],[])
+        self.assertEqual(plan['calculations'],[])
     def test_quote_whitespace_and_unicode_normalization(self):
         plan={'candidate_rules':[{'ad_id':self.b['ads'][0]['ad_id'],'scope_id':self.b['scopes'][0]['scope_id'],
-            'source_id':self.req['case_id'],'quote':'Boston’s cheaper Starbucks video\n is on the booking list'}]}
+            'allowed':True,'source_id':self.req['case_id'],'quote':'Boston’s cheaper Starbucks video\n is on the booking list'}]}
         self.assertIs(validate_plan(plan,self.b),plan)
     def test_unique_verbatim_quote_rebinds_wrong_source_id(self):
         quote='The campaign focuses on the convenience of mobile ordering and the benefits of Starbucks Rewards.'
         plan={'candidate_rules':[{'ad_id':self.b['ads'][0]['ad_id'],'scope_id':self.b['scopes'][0]['scope_id'],
-            'source_id':self.req['case_id'],'quote':quote}]}
+            'allowed':True,'source_id':self.req['case_id'],'quote':quote}]}
         validate_plan(plan,self.b)
         self.assertEqual(plan['candidate_rules'][0]['source_id'],self.b['brief']['source_id'])
     def test_malformed_provider_json_uses_one_measured_repair(self):
@@ -114,6 +131,13 @@ class CoreTests(unittest.TestCase):
             answer=asyncio.run(client.ask('plan','system',{'x':1},case_id='case_test'))
             self.assertEqual(answer,{'text':'repaired'})
             self.assertEqual(len((Path(td)/'usage.jsonl').read_text().splitlines()),2)
+    def test_completed_comparisons_use_evidence_arms_even_if_model_omits_them(self):
+        computed=completed_comparisons(self.b,{})
+        output=finalize_comparisons([],computed,None)
+        self.assertEqual({x['comparison_id'] for x in output},{x['comparison_id'] for x in self.b['ab_tests']})
+        for item in output:
+            expected={x['arm_id'] for x in self.b['ab_tests'] if x['comparison_id']==item['comparison_id']}
+            self.assertEqual(set(item['arms']),expected)
     def test_experiment_budget_not_rollout_deduction(self):
         p={'experiment':{'arm_costs_usd':[25,25],'one_time_fee_usd':10,'delivery_days':2,'reporting_days':7,'result_deadline':'2026-06-07'}}
         r=experiment_feasibility(p,self.req,50)
