@@ -87,13 +87,23 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(calculate({'op':'div','args':[{'ref':'x','field':'spend'},4]},{'x':{'spend':20}}),5)
         self.assertIsNone(calculate({'op':'div','args':[3,0]},{}))
         with self.assertRaises(ValueError):calculate({'op':'exec','args':[]},{})
-    def test_unsupported_constraint_rejected(self):
+    def test_unknown_minimum_still_rejected(self):
         with self.assertRaises(ValueError):validate_plan({'minimum_outcomes':10},self.b)
-        with self.assertRaises(ValueError):validate_plan({'candidate_rules':[{'source_id':self.req['case_id'],'quote':'invented'}]},self.b)
+    def test_nonliteral_quote_warns_but_keeps_resolvable_source(self):
+        plan={'candidate_rules':[{'ad_id':self.b['ads'][0]['ad_id'],'scope_id':self.b['scopes'][0]['scope_id'],
+            'source_id':self.req['case_id'],'quote':'invented'}]}
+        self.assertIs(validate_plan(plan,self.b),plan)
+        self.assertEqual(plan['citation_warnings'][0]['source_id'],self.req['case_id'])
     def test_quote_whitespace_and_unicode_normalization(self):
         plan={'candidate_rules':[{'ad_id':self.b['ads'][0]['ad_id'],'scope_id':self.b['scopes'][0]['scope_id'],
             'source_id':self.req['case_id'],'quote':'Boston’s cheaper Starbucks video\n is on the booking list'}]}
         self.assertIs(validate_plan(plan,self.b),plan)
+    def test_unique_verbatim_quote_rebinds_wrong_source_id(self):
+        quote='The campaign focuses on the convenience of mobile ordering and the benefits of Starbucks Rewards.'
+        plan={'candidate_rules':[{'ad_id':self.b['ads'][0]['ad_id'],'scope_id':self.b['scopes'][0]['scope_id'],
+            'source_id':self.req['case_id'],'quote':quote}]}
+        validate_plan(plan,self.b)
+        self.assertEqual(plan['candidate_rules'][0]['source_id'],self.b['brief']['source_id'])
     def test_malformed_provider_json_uses_one_measured_repair(self):
         usage={'prompt_tokens':10,'completion_tokens':4}
         malformed={'model':'mock','choices':[{'message':{'content':'{"text":"bad "quote""}'}}],'usage':usage}
