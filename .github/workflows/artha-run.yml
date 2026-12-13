@@ -1,0 +1,84 @@
+name: ARTHA model run
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Run worked samples first, or all scored cases
+        required: true
+        type: choice
+        options:
+          - samples
+          - scored
+
+permissions:
+  contents: read
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out the submission branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Check model configuration
+        env:
+          ARTHA_API_KEY: ${{ secrets.ARTHA_API_KEY }}
+          ARTHA_BASE_URL: ${{ vars.ARTHA_BASE_URL }}
+          ARTHA_MODEL: ${{ vars.ARTHA_MODEL }}
+          ARTHA_PRICING_JSON: ${{ vars.ARTHA_PRICING_JSON }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          missing = [name for name in ('ARTHA_API_KEY', 'ARTHA_BASE_URL', 'ARTHA_MODEL') if not os.getenv(name)]
+          if missing:
+              print('Configure repository secret ARTHA_API_KEY and repository variables ARTHA_BASE_URL and ARTHA_MODEL. Missing: ' + ', '.join(missing))
+              sys.exit(1)
+          if not os.getenv('ARTHA_PRICING_JSON'):
+              print('ARTHA_PRICING_JSON is missing. The run can proceed, but priced packaging will fail.')
+          PY
+
+      - name: Run sample requests
+        if: inputs.stage == 'samples'
+        env:
+          ARTHA_API_KEY: ${{ secrets.ARTHA_API_KEY }}
+          ARTHA_BASE_URL: ${{ vars.ARTHA_BASE_URL }}
+          ARTHA_MODEL: ${{ vars.ARTHA_MODEL }}
+          ARTHA_PRICING_JSON: ${{ vars.ARTHA_PRICING_JSON }}
+        run: |
+          python code/main.py --samples --run-dir code/runs/samples --concurrency 1
+          python code/evaluation/main.py --predictions sample_predictions.csv --report code/evaluation/sample_agent.md
+
+      - name: Run all scored requests and package code
+        if: inputs.stage == 'scored'
+        env:
+          ARTHA_API_KEY: ${{ secrets.ARTHA_API_KEY }}
+          ARTHA_BASE_URL: ${{ vars.ARTHA_BASE_URL }}
+          ARTHA_MODEL: ${{ vars.ARTHA_MODEL }}
+          ARTHA_PRICING_JSON: ${{ vars.ARTHA_PRICING_JSON }}
+        run: |
+          python code/main.py --run-dir code/runs/scored --concurrency 1
+          python code/package.py --run-dir code/runs/scored
+
+      - name: Store generated run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artha-${{ inputs.stage }}-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            sample_predictions.csv
+            output.csv
+            code.zip
+            code/runs/${{ inputs.stage }}/evaluation/**
+            code/runs/${{ inputs.stage }}/traces/**
