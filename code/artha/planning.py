@@ -6,7 +6,9 @@ from .metrics import D
 
 
 def validate_plan(plan,bundle):
+    if not isinstance(plan,dict):raise ValueError('Planner must return a JSON object')
     sources=ledger(bundle)
+    warnings=[]
     # Models often preserve the words in a citation but normalize line wraps,
     # Unicode apostrophes/dashes, or non-breaking spaces from markdown/CSV.
     # Compare a conservative canonical form: text and numbers remain intact;
@@ -18,7 +20,9 @@ def validate_plan(plan,bundle):
         return ' '.join(value.split())
     def sourced(item):
         source=sources.get(item.get('source_id')); quote=item.get('quote')
-        if not isinstance(quote,str) or not quote.strip(): raise ValueError('Plan constraint lacks source/quote')
+        if not isinstance(quote,str) or not quote.strip():
+            warnings.append({'source_id':item.get('source_id'),'reason':'missing source quote'})
+            return False
         wanted=normalize_quote(quote)
         def contains(x):
             if isinstance(x,str):return wanted in normalize_quote(x)
@@ -39,22 +43,106 @@ def validate_plan(plan,bundle):
             # Source IDs are still required to resolve; a nonliteral quote alone
             # is not enough to discard an otherwise valid request. The reviewer
             # sees this warning and checks entailment against the full evidence.
-            plan.setdefault('citation_warnings',[]).append({'source_id':item['source_id'],'quote':quote[:120]})
-            return True
-        raise ValueError(f'Plan source ID is unknown and its quote cannot be uniquely resolved: {item.get("source_id")!r}')
+            warnings.append({'source_id':item.get('source_id'),'quote':quote[:120],'reason':'quote is not a literal source excerpt'})
+            return False
+        warnings.append({'source_id':item.get('source_id'),'quote':quote[:120],'reason':'source ID is unknown and quote cannot be uniquely resolved'})
+        return False
+
+    def object_list(field):
+        raw=plan.get(field,[])
+        if not isinstance(raw,list):
+            warnings.append({'field':field,'reason':'expected a list; ignored malformed planner value'})
+            return []
+        rows=[x for x in raw if isinstance(x,dict)]
+        if len(rows)!=len(raw):warnings.append({'field':field,'reason':'ignored malformed non-object entries'})
+        return rows
+
     if plan.get('allocation_mode','continuous') not in ('continuous','exclusive_blocks'):raise ValueError('Invalid allocation mode')
     minimum=plan.get('minimum_outcomes',0)
-    if not isinstance(minimum,int) or minimum<0:raise ValueError('Invalid minimum')
-    if minimum and not plan.get('constraints_evidence'):raise ValueError('Minimum lacks evidence')
-    for field in ('contribution_terms','candidate_rules','additional_guardrails','blocks','constraints_evidence'):
-        for item in plan.get(field,[]):sourced(item)
-    if plan.get('experiment'):sourced(plan['experiment'])
-    if plan.get('allocation_mode')=='exclusive_blocks' and not plan.get('blocks'):raise ValueError('Fixed booking request lacks blocks')
+    if not isinstance(minimum,int) or isinstance(minimum,bool) or minimum<0:
+        warnings.append({'field':'minimum_outcomes','reason':'invalid threshold ignored'});minimum=0
+    plan['minimum_outcomes']=minimum
+    if not isinstance(plan.get('requirements',[]),list):
+        warnings.append({'field':'requirements','reason':'malformed requirements ignored'});plan['requirements']=[]
+    else:plan['requirements']=[x for x in plan.get('requirements',[]) if isinstance(x,str)]
+
+    # Sanitize model-produced optional records before they reach deterministic
+    # tools. A single malformed planner field must not abort every request.
+    schemas={
+        'contribution_terms':lambda x: all(k in x for k in ('ad_id','value_usd','published_on','effective_on')),
+        'candidate_rules':lambda x: all(k in x for k in ('ad_id','scope_id','allowed')),
+        'additional_guardrails':lambda x: all(k in x for k in ('metric','operator','limit_pct')) and x.get('operator') in ('<=','<','>=','>','=='),
+        'blocks':lambda x: all(k in x for k in ('ad_id','scope_id','price_usd')),
+        'constraints_evidence':lambda x: True,
+        'media_requests':lambda x: 'ad_id' in x and isinstance(x.get('timestamps_ms',[]),list),
+    }
+    for field,valid in schemas.items():
+        kept=[]
+        for item in object_list(field):
+            if not valid(item):warnings.append({'field':field,'reason':'incomplete record ignored'});continue
+            if field!='media_requests' and not sourced(item):continue
+            kept.append(item)
+        plan[field]=kept
+    if minimum and not plan['constraints_evidence']:
+        warnings.append({'field':'minimum_outcomes','reason':'threshold retained conservatively but lacks a verifiable supporting quote'})
+    exp=plan.get('experiment')
+    if exp is not None:
+        if not isinstance(exp,dict) or not sourced(exp):
+            warnings.append({'field':'experiment','reason':'unsupported or malformed experiment omitted'});plan['experiment']=None
+        else:
+            costs=exp.get('arm_costs_usd')
+            if costs is not None and (not isinstance(costs,list) or len(costs)!=2 or any(not isinstance(v,(int,float)) or isinstance(v,bool) or v<0 for v in costs)):
+                warnings.append({'field':'experiment','reason':'invalid arm costs omitted'});exp['arm_costs_usd']=None
+            fee=exp.get('one_time_fee_usd',0)
+            if not isinstance(fee,(int,float)) or isinstance(fee,bool) or fee<0:exp['one_time_fee_usd']=0
+            if not isinstance(exp.get('delivery_days'),(int,float)) or isinstance(exp.get('delivery_days'),bool):exp['delivery_days']=None
+            if not isinstance(exp.get('reporting_days'),(int,float)) or isinstance(exp.get('reporting_days'),bool):exp['reporting_days']=None
+            for key in ('delivery_days','reporting_days'):
+                if exp[key] is not None and exp[key]<0:exp[key]=None
+            if isinstance(exp.get('result_deadline'),str):
+                try:date.fromisoformat(exp['result_deadline'])
+                except ValueError:exp['result_deadline']=None
+            else:exp['result_deadline']=None
+
     aids={a['ad_id'] for a in bundle['ads']};sids={s['scope_id'] for s in bundle['scopes']}
     for field in ('candidate_rules','blocks','contribution_terms','media_requests'):
-        for item in plan.get(field,[]):
-            if item['ad_id'] not in aids:raise ValueError('Unknown ad in plan')
-            if 'scope_id' in item and item['scope_id'] not in sids:raise ValueError('Unknown scope in plan')
+        kept=[]
+        for item in plan[field]:
+            if item['ad_id'] not in aids or ('scope_id' in item and item['scope_id'] not in sids):
+                warnings.append({'field':field,'reason':'unknown ad or scope ignored'});continue
+            kept.append(item)
+        plan[field]=kept
+    valid_terms=[]
+    for item in plan['contribution_terms']:
+        valid_dates=True
+        for key in ('published_on','effective_on'):
+            try:date.fromisoformat(item[key])
+            except (ValueError,TypeError):valid_dates=False
+        if isinstance(item.get('value_usd'),(int,float)) and not isinstance(item.get('value_usd'),bool) and valid_dates:
+            valid_terms.append(item)
+        else:warnings.append({'field':'contribution_terms','reason':'invalid value/date omitted'})
+    plan['contribution_terms']=valid_terms
+    plan['blocks']=[x for x in plan['blocks'] if isinstance(x.get('price_usd'),(int,float)) and not isinstance(x.get('price_usd'),bool) and x['price_usd']>0]
+    valid_metrics={r['metric'] for r in bundle['secondary_reports']}
+    plan['additional_guardrails']=[x for x in plan['additional_guardrails'] if x['metric'] in valid_metrics and isinstance(x['limit_pct'],(int,float)) and not isinstance(x['limit_pct'],bool)]
+    plan['media_requests']=[x for x in plan['media_requests'] if all(isinstance(t,int) and not isinstance(t,bool) and t>=0 for t in x.get('timestamps_ms',[]))]
+    def expression_supported(expr,depth=0):
+        if depth>20:return False
+        if isinstance(expr,(int,float)) and not isinstance(expr,bool):return True
+        if not isinstance(expr,dict):return False
+        if 'ref' in expr:
+            source=sources.get(expr.get('ref'));field=expr.get('field')
+            return isinstance(source,dict) and isinstance(field,str) and isinstance(source.get(field),(int,float)) and not isinstance(source.get(field),bool)
+        op=expr.get('op');args=expr.get('args')
+        if op not in ('add','sub','mul','div','min','max','floor','ceil') or not isinstance(args,list):return False
+        if op in ('sub','div','floor','ceil') and len(args)!=(1 if op in ('floor','ceil') else 2):return False
+        return bool(args) and all(expression_supported(x,depth+1) for x in args)
+    calculations=[]
+    for item in object_list('calculations'):
+        if isinstance(item.get('name'),str) and expression_supported(item.get('expression')):calculations.append(item)
+        else:warnings.append({'field':'calculations','reason':'unsupported source or malformed expression ignored'})
+    plan['calculations']=calculations
+    if warnings:plan['citation_warnings']=warnings
     return plan
 
 
