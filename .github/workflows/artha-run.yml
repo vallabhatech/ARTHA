@@ -86,7 +86,7 @@ jobs:
 
       - name: Restore successful case checkpoints
         if: github.event_name == 'push' || inputs.stage == 'samples'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: code/runs/samples
           key: artha-samples-${{ hashFiles('code/**/*.py', 'dataset/**/*.csv', 'dataset/**/*.sqlite') }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -114,6 +114,13 @@ jobs:
         run: |
           python code/main.py --run-dir code/runs/scored --concurrency 1
           python code/package.py --run-dir code/runs/scored
+
+      - name: Save sample checkpoints, including on failure
+        if: always() && (github.event_name == 'push' || inputs.stage == 'samples')
+        uses: actions/cache/save@v4
+        with:
+          path: code/runs/samples
+          key: artha-samples-${{ hashFiles('code/**/*.py', 'dataset/**/*.csv', 'dataset/**/*.sqlite') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Store generated run artifacts
         if: always()
