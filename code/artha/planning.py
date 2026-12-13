@@ -1,4 +1,5 @@
 import math
+import unicodedata
 from datetime import date,timedelta
 from .evidence import ledger
 from .metrics import D
@@ -6,11 +7,21 @@ from .metrics import D
 
 def validate_plan(plan,bundle):
     sources=ledger(bundle)
+    # Models often preserve the words in a citation but normalize line wraps,
+    # Unicode apostrophes/dashes, or non-breaking spaces from markdown/CSV.
+    # Compare a conservative canonical form: text and numbers remain intact;
+    # only Unicode compatibility forms, whitespace, and common quote/dash
+    # glyph variants are normalized.
+    glyphs=str.maketrans({'’':"'",'‘':"'",'“':'"','”':'"','–':'-','—':'-'})
+    def normalize_quote(value):
+        value=unicodedata.normalize('NFKC',value).translate(glyphs).casefold()
+        return ' '.join(value.split())
     def sourced(item):
         source=sources.get(item.get('source_id')); quote=item.get('quote')
         if source is None or not isinstance(quote,str) or not quote.strip(): raise ValueError('Plan constraint lacks source/quote')
+        wanted=normalize_quote(quote)
         def contains(x):
-            if isinstance(x,str):return quote in x
+            if isinstance(x,str):return wanted in normalize_quote(x)
             if isinstance(x,dict):return any(contains(v) for v in x.values())
             if isinstance(x,list):return any(contains(v) for v in x)
             return False
