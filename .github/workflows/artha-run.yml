@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 360
     env:
       ARTHA_STAGE: ${{ github.event_name == 'push' && 'samples' || inputs.stage }}
+      ARTHA_MIN_REQUEST_INTERVAL_SECONDS: ${{ vars.ARTHA_MIN_REQUEST_INTERVAL_SECONDS || '6' }}
     steps:
       - name: Check out the submission branch
         uses: actions/checkout@v4
@@ -92,6 +93,20 @@ jobs:
           key: artha-samples-${{ hashFiles('code/**/*.py', 'dataset/**/*.csv', 'dataset/**/*.sqlite') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             artha-samples-${{ hashFiles('code/**/*.py', 'dataset/**/*.csv', 'dataset/**/*.sqlite') }}-
+            artha-samples-
+
+      - name: Keep reusable model responses and reset stale run state
+        if: (github.event_name == 'push' || inputs.stage == 'samples') && inputs.resume_run_id == ''
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          root = Path('code/runs/samples')
+          root.mkdir(parents=True, exist_ok=True)
+          for item in root.iterdir():
+              if item.name not in ('cache', 'usage.jsonl'):
+                  shutil.rmtree(item) if item.is_dir() else item.unlink()
+          PY
 
       - name: Run sample requests
         if: github.event_name == 'push' || inputs.stage == 'samples'
